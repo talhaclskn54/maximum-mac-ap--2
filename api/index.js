@@ -1,17 +1,29 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://selcuksporthd.net/#').replace(/\/+$/, '');
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://selcuksporthd.net')
+    .replace(/#.*$/, '')
+    .replace(/\/+$/, '');
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
+const BLOCKED_M3U8_HOSTS = /(?:video\.bsky\.app|googlesyndication|doubleclick|imasdk|vast|ads\.)/i;
+
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
+    const cleaned = String(raw).trim().replace(/#.*$/, '').replace(/\/+$/, '');
+    if (!cleaned) return DEFAULT_TARGET;
+
     try {
-        const u = new URL(String(raw).trim());
+        const u = new URL(cleaned);
         return `${u.protocol}//${u.host}`;
     } catch {
-        return DEFAULT_TARGET;
+        try {
+            const u = new URL(`https://${cleaned}`);
+            return `${u.protocol}//${u.host}`;
+        } catch {
+            return DEFAULT_TARGET;
+        }
     }
 }
 
@@ -60,7 +72,7 @@ function normalizeText(str) {
 }
 
 function makeProxyUrl(targetUrl, referer, kind = 'auto') {
-    return `/?proxyM3u8=1&kind=${kind}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+    return `/?proxyM3u8=1&kind=${encodeURIComponent(kind)}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
 }
 
 function extractM3u8Candidates(text, baseUrl) {
@@ -74,7 +86,16 @@ function extractM3u8Candidates(text, baseUrl) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) found.add(resolved);
     }
-    return [...found];
+
+    const filtered = [...found].filter((u) => !BLOCKED_M3U8_HOSTS.test(u));
+    filtered.sort((a, b) => {
+        const score = (u) =>
+            (/master|playlist|index/i.test(u) ? 2 : 0) +
+            (/720|1080|hd/i.test(u) ? 1 : 0);
+        return score(b) - score(a);
+    });
+
+    return filtered;
 }
 
 function rewriteM3u8Playlist(manifestText, manifestUrl, referer) {
@@ -111,7 +132,12 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
 
     const m3u8Candidates = extractM3u8Candidates(html, pageUrl);
     if (m3u8Candidates.length > 0) {
-        return { type: 'hls', streamUrl: m3u8Candidates[0], candidates: m3u8Candidates, resolvedFrom: pageUrl };
+        return {
+            type: 'hls',
+            streamUrl: m3u8Candidates[0],
+            candidates: m3u8Candidates,
+            resolvedFrom: pageUrl
+        };
     }
 
     const $ = cheerio.load(html);
@@ -119,7 +145,7 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
     $('iframe').each((_, el) => {
         const src = $(el).attr('src') || $(el).attr('data-src');
         const abs = resolveUrl(src, pageUrl);
-        if (abs) iframeUrls.push(abs);
+        if (abs && !iframeUrls.includes(abs)) iframeUrls.push(abs);
     });
 
     if (depth < 1) {
@@ -134,7 +160,12 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
     }
 
     if (iframeUrls.length > 0) {
-        return { type: 'iframe', streamUrl: iframeUrls[0], candidates: iframeUrls, resolvedFrom: pageUrl };
+        return {
+            type: 'iframe',
+            streamUrl: iframeUrls[0],
+            candidates: iframeUrls,
+            resolvedFrom: pageUrl
+        };
     }
 
     return null;
@@ -264,8 +295,9 @@ module.exports = async (req, res) => {
         setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
-        const fallbackKey = req.query.getStream && req.query.url
-            ? `stream:${resolveUrl(req.query.url, activeDomain)}`
+        const pageUrl = req.query.url ? resolveUrl(req.query.url, activeDomain) : null;
+        const fallbackKey = req.query.getStream && pageUrl
+            ? `stream:${pageUrl}`
             : `list:${activeDomain}`;
         const fallback = getCache(fallbackKey);
         if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
