@@ -1,9 +1,30 @@
+const fs = require('fs');
+const path = require('path');
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://golvarhd.top/').replace(/\/+$/, '');
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://golvarhd.top').replace(/\/+$/, '');
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
+
+function loadFallbackChannels() {
+    const candidates = [
+        path.join(process.cwd(), 'channels.json'),
+        path.join(__dirname, '..', 'channels.json')
+    ];
+
+    for (const filePath of candidates) {
+        try {
+            if (!fs.existsSync(filePath)) continue;
+            const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            if (Array.isArray(parsed)) return parsed;
+            if (Array.isArray(parsed?.maclar)) return parsed.maclar;
+        } catch {
+            // bozuk JSON varsa sonraki yola geç
+        }
+    }
+    return [];
+}
 
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
@@ -28,9 +49,13 @@ function buildHeaders(domain, refererOverride) {
     return {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Referer': refererOverride || `${domain}/`,
-        'Origin': domain,
-        'Accept': '*/*',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Upgrade-Insecure-Requests': '1',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'same-origin',
         'Cache-Control': 'no-cache'
     };
 }
@@ -38,10 +63,7 @@ function buildHeaders(domain, refererOverride) {
 function getCache(key) {
     const entry = cache.get(key);
     if (!entry) return null;
-    return {
-        data: entry.data,
-        expired: Date.now() > entry.expiresAt
-    };
+    return { data: entry.data, expired: Date.now() > entry.expiresAt };
 }
 
 function setCache(key, data) {
@@ -260,15 +282,38 @@ module.exports = async (req, res) => {
             maclar.push({ title, time: timeMatch ? timeMatch[0] : 'CANLI', pageUrl: fullUrl });
         });
 
-        const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
+        const finalMaclar = maclar.length > 0 ? maclar : loadFallbackChannels();
+        const usedFallback = maclar.length === 0 && finalMaclar.length > 0;
+
+        const payload = {
+            basarili: true,
+            domain: activeDomain,
+            toplam: finalMaclar.length,
+            maclar: finalMaclar,
+            fallback: usedFallback
+        };
         setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
-        const fallbackKey = req.query.getStream && req.query.url
-            ? `stream:${resolveUrl(req.query.url, activeDomain)}`
+        const pageUrl = req.query.url ? resolveUrl(req.query.url, activeDomain) : null;
+        const fallbackKey = req.query.getStream && pageUrl
+            ? `stream:${pageUrl}`
             : `list:${activeDomain}`;
         const fallback = getCache(fallbackKey);
         if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
+
+        const fileFallback = loadFallbackChannels();
+        if (!req.query.getStream && fileFallback.length > 0) {
+            return res.status(200).json({
+                basarili: true,
+                domain: activeDomain,
+                toplam: fileFallback.length,
+                maclar: fileFallback,
+                fallback: true,
+                upstreamStatus: error.response?.status || null,
+                stale: true
+            });
+        }
 
         return res.status(500).json({
             basarili: false,
