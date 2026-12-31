@@ -1,51 +1,17 @@
-const fs = require('fs');
-const path = require('path');
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://golvarhd.top')
-    .replace(/#.*$/, '')
-    .replace(/\/+$/, '');
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://fixbettv84.com/').replace(/\/+$/, '');
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
-const BLOCKED_M3U8_HOSTS = /(?:video\.bsky\.app|googlesyndication|doubleclick|imasdk|vast|ads\.)/i;
-
-function loadFallbackChannels() {
-    const candidates = [
-        path.join(process.cwd(), 'channels.json'),
-        path.join(__dirname, '..', 'channels.json')
-    ];
-
-    for (const filePath of candidates) {
-        try {
-            if (!fs.existsSync(filePath)) continue;
-            const raw = fs.readFileSync(filePath, 'utf8');
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) return parsed;
-            if (Array.isArray(parsed?.maclar)) return parsed.maclar;
-        } catch {
-            // bozuk JSON varsa sonraki yola geç
-        }
-    }
-    return [];
-}
-
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
-    const cleaned = String(raw).trim().replace(/#.*$/, '').replace(/\/+$/, '');
-    if (!cleaned) return DEFAULT_TARGET;
-
     try {
-        const u = new URL(cleaned);
+        const u = new URL(String(raw).trim());
         return `${u.protocol}//${u.host}`;
     } catch {
-        try {
-            const u = new URL(`https://${cleaned}`);
-            return `${u.protocol}//${u.host}`;
-        } catch {
-            return DEFAULT_TARGET;
-        }
+        return DEFAULT_TARGET;
     }
 }
 
@@ -56,12 +22,6 @@ function resolveUrl(href, baseUrl) {
     } catch {
         return null;
     }
-}
-
-function extractUrlFromOnclick(onclick) {
-    if (!onclick) return null;
-    const m = String(onclick).match(/(?:location\.href|window\.open)\s*\(?\s*['"]([^'"]+)['"]/i);
-    return m ? m[1] : null;
 }
 
 function buildHeaders(domain, refererOverride) {
@@ -99,15 +59,8 @@ function normalizeText(str) {
         .replace(/ç/g, 'c');
 }
 
-function cleanTitle(str) {
-    return String(str || '')
-        .replace(/\s+/g, ' ')
-        .replace(/\s*[▶►]+\s*$/g, '')
-        .trim();
-}
-
 function makeProxyUrl(targetUrl, referer, kind = 'auto') {
-    return `/?proxyM3u8=1&kind=${encodeURIComponent(kind)}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+    return `/?proxyM3u8=1&kind=${kind}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
 }
 
 function extractM3u8Candidates(text, baseUrl) {
@@ -121,16 +74,7 @@ function extractM3u8Candidates(text, baseUrl) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) found.add(resolved);
     }
-
-    const filtered = [...found].filter((u) => !BLOCKED_M3U8_HOSTS.test(u));
-    filtered.sort((a, b) => {
-        const score = (u) =>
-            (/master|playlist|index/i.test(u) ? 2 : 0) +
-            (/720|1080|hd/i.test(u) ? 1 : 0);
-        return score(b) - score(a);
-    });
-
-    return filtered;
+    return [...found];
 }
 
 function rewriteM3u8Playlist(manifestText, manifestUrl, referer) {
@@ -167,12 +111,7 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
 
     const m3u8Candidates = extractM3u8Candidates(html, pageUrl);
     if (m3u8Candidates.length > 0) {
-        return {
-            type: 'hls',
-            streamUrl: m3u8Candidates[0],
-            candidates: m3u8Candidates,
-            resolvedFrom: pageUrl
-        };
+        return { type: 'hls', streamUrl: m3u8Candidates[0], candidates: m3u8Candidates, resolvedFrom: pageUrl };
     }
 
     const $ = cheerio.load(html);
@@ -180,7 +119,7 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
     $('iframe').each((_, el) => {
         const src = $(el).attr('src') || $(el).attr('data-src');
         const abs = resolveUrl(src, pageUrl);
-        if (abs && !iframeUrls.includes(abs)) iframeUrls.push(abs);
+        if (abs) iframeUrls.push(abs);
     });
 
     if (depth < 1) {
@@ -195,12 +134,7 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
     }
 
     if (iframeUrls.length > 0) {
-        return {
-            type: 'iframe',
-            streamUrl: iframeUrls[0],
-            candidates: iframeUrls,
-            resolvedFrom: pageUrl
-        };
+        return { type: 'iframe', streamUrl: iframeUrls[0], candidates: iframeUrls, resolvedFrom: pageUrl };
     }
 
     return null;
@@ -288,20 +222,6 @@ module.exports = async (req, res) => {
                 iframes.push({ src: $(el).attr('src') || '', dataSrc: $(el).attr('data-src') || '' });
             });
 
-            const sampleCards = [];
-            $('a, tr, li, button, [data-url], [data-href], [data-stream], [onclick]').each((_, el) => {
-                if (sampleCards.length >= 20) return false;
-                const text = cleanTitle($(el).text());
-                if (!text || text.length > 140) return;
-                if (/\b\d{2}:\d{2}\b|canli|bein|spor|tivibu|nba|futbol|basketbol/i.test(normalizeText(text))) {
-                    sampleCards.push({
-                        tag: el.tagName,
-                        text,
-                        href: $(el).attr('href') || $(el).attr('data-url') || extractUrlFromOnclick($(el).attr('onclick')) || ''
-                    });
-                }
-            });
-
             const m3u8Hits = extractM3u8Candidates(html, activeDomain).slice(0, 15);
             return res.status(200).json({
                 basarili: true,
@@ -310,93 +230,45 @@ module.exports = async (req, res) => {
                 htmlLength: html.length,
                 iframeCount: iframes.length,
                 iframes: iframes.slice(0, 10),
-                m3u8Hits,
-                sampleCards
+                m3u8Hits
             });
         }
 
         const maclar = [];
         const seen = new Set();
 
-        const selectors = [
-            'a',
-            'tr',
-            'li',
-            'button',
-            '[data-url]',
-            '[data-href]',
-            '[data-stream]',
-            '[onclick]',
-            '[class*="match"]',
-            '[class*="mac"]',
-            '[class*="kanal"]',
-            '[class*="channel"]'
-        ].join(', ');
-
-        $(selectors).each((_, element) => {
-            const $el = $(element);
-            const rawHref =
-                $el.attr('href') ||
-                $el.attr('data-url') ||
-                $el.attr('data-href') ||
-                $el.attr('data-stream') ||
-                extractUrlFromOnclick($el.attr('onclick')) ||
-                $el.find('a[href]').first().attr('href') ||
-                '';
-
-            const title = cleanTitle($el.text());
-            if (!title || title.length <= 3 || title.length > 180) return;
+        $('a, [data-url], [data-href], [data-stream]').each((_, element) => {
+            const href =
+                $(element).attr('href') ||
+                $(element).attr('data-url') ||
+                $(element).attr('data-href') ||
+                $(element).attr('data-stream');
+            const title = $(element).text().trim().replace(/\s+/g, ' ');
+            if (!href || title.length <= 3) return;
 
             const lower = normalizeText(title);
             const hasTime = /\b\d{2}:\d{2}\b/.test(title);
             const hasVs = /\s-\s|\sv\s|\bvs\b/i.test(lower);
-            const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor|nba|futbol|basketbol|canli)\b/i.test(lower);
+            const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor)\b/i.test(lower);
             if (!hasTime && !hasVs && !isChannel) return;
 
-            const fullUrl = resolveUrl(rawHref, activeDomain) || activeDomain;
-            const key = `${lower}|${fullUrl}`;
-            if (seen.has(key)) return;
-            seen.add(key);
+            const fullUrl = resolveUrl(href, activeDomain);
+            if (!fullUrl || seen.has(fullUrl)) return;
+            seen.add(fullUrl);
 
             const timeMatch = title.match(/\b\d{2}:\d{2}\b/);
-            maclar.push({
-                title,
-                time: timeMatch ? timeMatch[0] : 'CANLI',
-                pageUrl: fullUrl
-            });
+            maclar.push({ title, time: timeMatch ? timeMatch[0] : 'CANLI', pageUrl: fullUrl });
         });
 
-        const fallbackMaclar = maclar.length === 0 ? loadFallbackChannels() : maclar;
-        const usedFallback = maclar.length === 0 && fallbackMaclar.length > 0;
-
-        const payload = {
-            basarili: true,
-            domain: activeDomain,
-            toplam: fallbackMaclar.length,
-            maclar: fallbackMaclar,
-            fallback: usedFallback
-        };
+        const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
         setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
-        const pageUrl = req.query.url ? resolveUrl(req.query.url, activeDomain) : null;
-        const fallbackKey = req.query.getStream && pageUrl
-            ? `stream:${pageUrl}`
+        const fallbackKey = req.query.getStream && req.query.url
+            ? `stream:${resolveUrl(req.query.url, activeDomain)}`
             : `list:${activeDomain}`;
         const fallback = getCache(fallbackKey);
         if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
-
-        const fileFallback = loadFallbackChannels();
-        if (!req.query.getStream && fileFallback.length > 0) {
-            return res.status(200).json({
-                basarili: true,
-                domain: activeDomain,
-                toplam: fileFallback.length,
-                maclar: fileFallback,
-                fallback: true,
-                stale: true
-            });
-        }
 
         return res.status(500).json({
             basarili: false,
