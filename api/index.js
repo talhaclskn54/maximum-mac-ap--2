@@ -117,7 +117,7 @@ function extractM3u8Candidates(text, baseUrl) {
     for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
         found.add(m[0]);
     }
-    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\*)?)(?:["'])/gi)) {
+    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) found.add(resolved);
     }
