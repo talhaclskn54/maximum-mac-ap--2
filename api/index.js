@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const axios = require('axios');
 const cheerio = require('cheerio');
 
@@ -8,6 +10,26 @@ const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
 const BLOCKED_M3U8_HOSTS = /(?:video\.bsky\.app|googlesyndication|doubleclick|imasdk|vast|ads\.)/i;
+
+function loadFallbackChannels() {
+    const candidates = [
+        path.join(process.cwd(), 'channels.json'),
+        path.join(__dirname, '..', 'channels.json')
+    ];
+
+    for (const filePath of candidates) {
+        try {
+            if (!fs.existsSync(filePath)) continue;
+            const raw = fs.readFileSync(filePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed;
+            if (Array.isArray(parsed?.maclar)) return parsed.maclar;
+        } catch {
+            // bozuk JSON varsa sonraki yola geç
+        }
+    }
+    return [];
+}
 
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
@@ -95,7 +117,7 @@ function extractM3u8Candidates(text, baseUrl) {
     for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
         found.add(m[0]);
     }
-    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
+    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\*)?)(?:["'])/gi)) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) found.add(resolved);
     }
@@ -344,7 +366,16 @@ module.exports = async (req, res) => {
             });
         });
 
-        const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
+        const fallbackMaclar = maclar.length === 0 ? loadFallbackChannels() : maclar;
+        const usedFallback = maclar.length === 0 && fallbackMaclar.length > 0;
+
+        const payload = {
+            basarili: true,
+            domain: activeDomain,
+            toplam: fallbackMaclar.length,
+            maclar: fallbackMaclar,
+            fallback: usedFallback
+        };
         setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
@@ -354,6 +385,18 @@ module.exports = async (req, res) => {
             : `list:${activeDomain}`;
         const fallback = getCache(fallbackKey);
         if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
+
+        const fileFallback = loadFallbackChannels();
+        if (!req.query.getStream && fileFallback.length > 0) {
+            return res.status(200).json({
+                basarili: true,
+                domain: activeDomain,
+                toplam: fileFallback.length,
+                maclar: fileFallback,
+                fallback: true,
+                stale: true
+            });
+        }
 
         return res.status(500).json({
             basarili: false,
