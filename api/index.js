@@ -1,7 +1,7 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://ardaspor49.top/').replace(/\/+$/, '');
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://selcuksporthd.net/#').replace(/\/+$/, '');
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
