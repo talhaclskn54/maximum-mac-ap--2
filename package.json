@@ -1,0 +1,14 @@
+{
+  "name": "mac-api-v2",
+  "version": "2.0.0",
+  "description": "Canlı maç, kanal ve yayın çözümleme API",
+  "main": "index.js",
+  "private": true,
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "cheerio": "^1.0.0"
+  }
+}
