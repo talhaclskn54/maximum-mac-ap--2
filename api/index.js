@@ -3,7 +3,7 @@ const path = require('path');
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://golvarhd.top/')
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://golvarhd.top')
     .replace(/#.*$/, '')
     .replace(/\/+$/, '');
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
