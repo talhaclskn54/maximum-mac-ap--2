@@ -1,0 +1,14 @@
+name: Saatlik Mac Yenileme
+
+on:
+  schedule:
+    - cron: '0 * * * *' # Her saat başı çalışır
+  workflow_dispatch: # İstersen Actions sekmesinden elle de tetikleyebilirsin
+
+jobs:
+  ping-api:
+    runs-on: ubuntu-latest
+    steps:
+      - name: API Refresh Tetikle
+        run: |
+          curl -s -o /dev/null -w "HTTP %{http_code}\n" "https://maximum-mac-ap.vercel.app/?refresh=1"
