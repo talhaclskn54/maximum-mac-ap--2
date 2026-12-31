@@ -36,6 +36,12 @@ function resolveUrl(href, baseUrl) {
     }
 }
 
+function extractUrlFromOnclick(onclick) {
+    if (!onclick) return null;
+    const m = String(onclick).match(/(?:location\.href|window\.open)\s*\(?\s*['"]([^'"]+)['"]/i);
+    return m ? m[1] : null;
+}
+
 function buildHeaders(domain, refererOverride) {
     return {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -69,6 +75,13 @@ function normalizeText(str) {
         .replace(/ş/g, 's')
         .replace(/ö/g, 'o')
         .replace(/ç/g, 'c');
+}
+
+function cleanTitle(str) {
+    return String(str || '')
+        .replace(/\s+/g, ' ')
+        .replace(/\s*[▶►]+\s*$/g, '')
+        .trim();
 }
 
 function makeProxyUrl(targetUrl, referer, kind = 'auto') {
@@ -253,6 +266,20 @@ module.exports = async (req, res) => {
                 iframes.push({ src: $(el).attr('src') || '', dataSrc: $(el).attr('data-src') || '' });
             });
 
+            const sampleCards = [];
+            $('a, tr, li, button, [data-url], [data-href], [data-stream], [onclick]').each((_, el) => {
+                if (sampleCards.length >= 20) return false;
+                const text = cleanTitle($(el).text());
+                if (!text || text.length > 140) return;
+                if (/\b\d{2}:\d{2}\b|canli|bein|spor|tivibu|nba|futbol|basketbol/i.test(normalizeText(text))) {
+                    sampleCards.push({
+                        tag: el.tagName,
+                        text,
+                        href: $(el).attr('href') || $(el).attr('data-url') || extractUrlFromOnclick($(el).attr('onclick')) || ''
+                    });
+                }
+            });
+
             const m3u8Hits = extractM3u8Candidates(html, activeDomain).slice(0, 15);
             return res.status(200).json({
                 basarili: true,
@@ -261,34 +288,60 @@ module.exports = async (req, res) => {
                 htmlLength: html.length,
                 iframeCount: iframes.length,
                 iframes: iframes.slice(0, 10),
-                m3u8Hits
+                m3u8Hits,
+                sampleCards
             });
         }
 
         const maclar = [];
         const seen = new Set();
 
-        $('a, [data-url], [data-href], [data-stream]').each((_, element) => {
-            const href =
-                $(element).attr('href') ||
-                $(element).attr('data-url') ||
-                $(element).attr('data-href') ||
-                $(element).attr('data-stream');
-            const title = $(element).text().trim().replace(/\s+/g, ' ');
-            if (!href || title.length <= 3) return;
+        const selectors = [
+            'a',
+            'tr',
+            'li',
+            'button',
+            '[data-url]',
+            '[data-href]',
+            '[data-stream]',
+            '[onclick]',
+            '[class*="match"]',
+            '[class*="mac"]',
+            '[class*="kanal"]',
+            '[class*="channel"]'
+        ].join(', ');
+
+        $(selectors).each((_, element) => {
+            const $el = $(element);
+            const rawHref =
+                $el.attr('href') ||
+                $el.attr('data-url') ||
+                $el.attr('data-href') ||
+                $el.attr('data-stream') ||
+                extractUrlFromOnclick($el.attr('onclick')) ||
+                $el.find('a[href]').first().attr('href') ||
+                '';
+
+            const title = cleanTitle($el.text());
+            if (!title || title.length <= 3 || title.length > 180) return;
 
             const lower = normalizeText(title);
             const hasTime = /\b\d{2}:\d{2}\b/.test(title);
             const hasVs = /\s-\s|\sv\s|\bvs\b/i.test(lower);
-            const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor)\b/i.test(lower);
+            const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor|nba|futbol|basketbol|canli)\b/i.test(lower);
             if (!hasTime && !hasVs && !isChannel) return;
 
-            const fullUrl = resolveUrl(href, activeDomain);
-            if (!fullUrl || seen.has(fullUrl)) return;
-            seen.add(fullUrl);
+            const fullUrl = resolveUrl(rawHref, activeDomain) || activeDomain;
+            const key = `${lower}|${fullUrl}`;
+            if (seen.has(key)) return;
+            seen.add(key);
 
             const timeMatch = title.match(/\b\d{2}:\d{2}\b/);
-            maclar.push({ title, time: timeMatch ? timeMatch[0] : 'CANLI', pageUrl: fullUrl });
+            maclar.push({
+                title,
+                time: timeMatch ? timeMatch[0] : 'CANLI',
+                pageUrl: fullUrl
+            });
         });
 
         const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
