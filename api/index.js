@@ -15,15 +15,10 @@ function normalizeDomain(raw) {
     if (!cleaned) return DEFAULT_TARGET;
 
     try {
-        const u = new URL(cleaned);
+        const u = new URL(cleaned.startsWith('http') ? cleaned : `https://${cleaned}`);
         return `${u.protocol}//${u.host}`;
     } catch {
-        try {
-            const u = new URL(`https://${cleaned}`);
-            return `${u.protocol}//${u.host}`;
-        } catch {
-            return DEFAULT_TARGET;
-        }
+        return DEFAULT_TARGET;
     }
 }
 
@@ -103,24 +98,27 @@ function extractMediaFromText(text, baseUrl) {
     const streams = new Set();
     const matchIds = new Set();
     const endpoints = new Set();
+    const allUrls = new Set();
 
-    for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|m3u)(?:\?[^\s"'<>\\]*)?/gi)) {
+    for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|m3u|mp4)(?:\?[^\s"'<>\\]*)?/gi)) {
         if (!BLOCKED_M3U8_HOSTS.test(m[0])) {
-            m3u8.add(m[0]);
+            if (/\.m3u8/i.test(m[0])) m3u8.add(m[0]);
             streams.add(m[0]);
+            allUrls.add(m[0]);
         }
     }
-    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.(?:m3u8|mpd|m3u)(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
+    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.(?:m3u8|mpd|m3u|mp4)(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved && !BLOCKED_M3U8_HOSTS.test(resolved)) {
-            m3u8.add(resolved);
+            if (/\.m3u8/i.test(resolved)) m3u8.add(resolved);
             streams.add(resolved);
+            allUrls.add(resolved);
         }
     }
     for (const m of raw.matchAll(/matches\?id=([a-z0-9\-_]+)/gi)) {
         matchIds.add(m[1].toLowerCase());
     }
-    for (const m of raw.matchAll(/["']((?:\/|\.\.?\/)?(?:matches|channels?|streams?|api|live)[^"']{0,120})["']/gi)) {
+    for (const m of raw.matchAll(/["']((?:\/|\.\.?\/)?(?:matches|channels?|streams?|api|live|player|hls)[^"']{0,140})["']/gi)) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) endpoints.add(resolved);
     }
@@ -136,7 +134,8 @@ function extractMediaFromText(text, baseUrl) {
         m3u8: sortedM3u8,
         streams: [...streams],
         matchIds: [...matchIds],
-        endpoints: [...endpoints]
+        endpoints: [...endpoints],
+        allUrls: [...allUrls]
     };
 }
 
@@ -283,7 +282,13 @@ module.exports = async (req, res) => {
 
         const listKey = `list:${activeDomain}`;
         const cachedList = getCache(listKey);
-        if (cachedList && !cachedList.expired && req.query.debug !== '1' && req.query.refresh !== '1') {
+        if (
+            cachedList &&
+            !cachedList.expired &&
+            req.query.debug !== '1' &&
+            req.query.raw !== '1' &&
+            req.query.refresh !== '1'
+        ) {
             return res.status(200).json({ ...cachedList.data, cached: true });
         }
 
@@ -307,7 +312,6 @@ module.exports = async (req, res) => {
         const combinedText = `${html}\n${scriptTexts.join('\n')}`;
         const media = extractMediaFromText(combinedText, activeDomain);
 
-        // İlk iframe'in (ör. matches?id=bein-sports-1) içindeki script/listeyi de tara
         const iframes = [];
         $('iframe').each((_, el) => {
             const src = $(el).attr('src') || $(el).attr('data-src');
@@ -316,7 +320,7 @@ module.exports = async (req, res) => {
         });
 
         const primaryIframe = iframes.find((i) => i.abs && !/sporx\.com\/_iframe\/mac-merkezi/i.test(i.abs));
-        let iframeMedia = { m3u8: [], streams: [], matchIds: [], endpoints: [] };
+        let iframeMedia = { m3u8: [], streams: [], matchIds: [], endpoints: [], allUrls: [] };
         if (primaryIframe?.abs) {
             try {
                 const iframeResp = await axios.get(primaryIframe.abs, {
@@ -331,45 +335,12 @@ module.exports = async (req, res) => {
 
         const allMatchIds = [...new Set([...media.matchIds, ...iframeMedia.matchIds])];
         const allM3u8 = [...new Set([...media.m3u8, ...iframeMedia.m3u8])];
+        const allStreams = [...new Set([...media.streams, ...iframeMedia.streams])];
         const allEndpoints = [...new Set([...media.endpoints, ...iframeMedia.endpoints])];
 
-        if (req.query.debug === '1') {
-            return res.status(200).json({
-                basarili: true,
-                domain: activeDomain,
-                title: $('title').text().trim(),
-                htmlLength: html.length,
-                iframeCount: iframes.length,
-                iframes: iframes.slice(0, 10),
-                externalScripts: externalScripts.slice(0, 15),
-                matchIds: allMatchIds,
-                endpoints: allEndpoints.slice(0, 20),
-                m3u8Hits: allM3u8.slice(0, 25),
-                scriptSnippets: scriptTexts
-                    .filter((t) => /match|channel|stream|m3u8|bein|spor|hls/i.test(t))
-                    .map((t) => t.trim().slice(0, 500))
-                    .slice(0, 5)
-            });
-        }
-
-        const maclar = [];
-        const seen = new Set();
-
-        for (const id of allMatchIds) {
-            const pageUrl = `${activeDomain}/matches?id=${encodeURIComponent(id)}`;
-            const title = humanizeChannelId(id);
-            const key = `${title.toLowerCase()}|${pageUrl}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            maclar.push({
-                title,
-                time: 'CANLI',
-                id,
-                pageUrl,
-                streamUrl: allM3u8[0] || ''
-            });
-        }
-
+        // Tüm link ve butonları topla
+        const links = [];
+        const linkSeen = new Set();
         const selectors = [
             'a',
             'tr',
@@ -393,41 +364,94 @@ module.exports = async (req, res) => {
                 $el.find('a[href]').first().attr('href') ||
                 '';
 
-            const fullUrl = resolveUrl(rawHref, activeDomain) || activeDomain;
             const dataId = ($el.attr('data-id') || '').trim();
-            const isMatchLink = /matches\?id=/i.test(fullUrl) || Boolean(dataId);
-            const title = cleanTitle($el.text()) || humanizeChannelId(dataId) || '';
-            if (!title || title.length <= 2 || title.length > 180) return;
+            const fullUrl = resolveUrl(rawHref, activeDomain) || (dataId ? `${activeDomain}/matches?id=${encodeURIComponent(dataId)}` : '');
+            const title = cleanTitle($el.text()) || humanizeChannelId(dataId) || $el.attr('title') || '';
+            if (!title && !fullUrl) return;
 
+            const timeMatch = title.match(/\b([01]?\d|2[0-3]):[0-5]\d\b/);
+            const time = timeMatch ? timeMatch[0] : 'CANLI';
             const lower = normalizeText(title);
-            const isNoise = /\b(bahis|casino|slot|bonus|deneme|yatirim|giris|iletisim|tv rehberi|spor bahisleri)\b/i.test(lower);
-            const hasTime = /\b\d{2}:\d{2}\b/.test(title);
+            const isMatchLink = /matches\?id=/i.test(fullUrl || '') || Boolean(dataId);
+            const isNoise = /\b(bahis|casino|slot|bonus|deneme|yatirim|spor bahisleri)\b/i.test(lower);
             const hasVs = /\s-\s|\sv\s|\bvs\b/i.test(lower);
             const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor|nba|futbol|basketbol|canli)\b/i.test(lower);
 
-            if (isNoise && !hasTime && !hasVs && !isMatchLink) return;
-            if (!isMatchLink && !hasTime && !hasVs && !isChannel) return;
+            const key = `${title.toLowerCase()}|${fullUrl}`;
+            if (linkSeen.has(key)) return;
+            linkSeen.add(key);
 
-            const key = `${lower}|${fullUrl}`;
-            if (seen.has(key)) return;
-            seen.add(key);
-
-            const timeMatch = title.match(/\b\d{2}:\d{2}\b/);
-            maclar.push({
-                title,
-                time: timeMatch ? timeMatch[0] : 'CANLI',
-                pageUrl: fullUrl,
-                streamUrl: isMatchLink ? (allM3u8[0] || '') : ''
+            links.push({
+                title: title || humanizeChannelId(dataId) || 'Link',
+                time,
+                url: fullUrl,
+                isMatchOrChannel: Boolean(isMatchLink || timeMatch || hasVs || isChannel),
+                isNoise
             });
         });
+
+        const kanallar = allMatchIds.map((id) => {
+            const pageUrl = `${activeDomain}/matches?id=${encodeURIComponent(id)}`;
+            return {
+                id,
+                title: humanizeChannelId(id),
+                time: 'CANLI',
+                pageUrl,
+                streamUrl: allM3u8[0] || '',
+                proxyUrl: allM3u8[0] ? makeProxyUrl(allM3u8[0], pageUrl, 'm3u8') : null
+            };
+        });
+
+        const maclar = links
+            .filter((x) => x.isMatchOrChannel && !x.isNoise && x.title.length > 2 && x.title.length <= 180)
+            .map((x) => ({
+                title: x.title,
+                time: x.time,
+                pageUrl: x.url || activeDomain,
+                streamUrl: /matches\?id=/i.test(x.url || '') ? (allM3u8[0] || '') : ''
+            }));
+
+        if (req.query.debug === '1') {
+            return res.status(200).json({
+                basarili: true,
+                domain: activeDomain,
+                title: $('title').text().trim(),
+                htmlLength: html.length,
+                iframeCount: iframes.length,
+                iframes,
+                externalScripts,
+                matchIds: allMatchIds,
+                kanallar,
+                maclar,
+                endpoints: allEndpoints,
+                m3u8Hits: allM3u8,
+                streams: allStreams,
+                tumLinkler: links.slice(0, 120),
+                scriptSnippets: scriptTexts
+                    .filter((t) => /match|channel|stream|m3u8|bein|spor|hls|iframe/i.test(t))
+                    .map((t) => t.trim().slice(0, 800))
+                    .slice(0, 10)
+            });
+        }
+
+        if (req.query.raw === '1') {
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            return res.status(200).send(html);
+        }
 
         const payload = {
             basarili: true,
             domain: activeDomain,
-            toplam: maclar.length,
-            matchIds: allMatchIds,
+            toplamMac: maclar.length,
+            toplamKanal: kanallar.length,
+            toplamLink: links.length,
+            maclar,
+            kanallar,
+            iframes,
             m3u8Hits: allM3u8,
-            maclar
+            streams: allStreams,
+            endpoints: allEndpoints,
+            tumLinkler: links
         };
         setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
