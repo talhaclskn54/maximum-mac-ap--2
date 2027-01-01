@@ -143,16 +143,28 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
         timeout: 9000
     });
     const html = String(resp.data || '');
+    const $ = cheerio.load(html);
 
-    const candidates = extractM3u8(html, pageUrl);
-    if (candidates.length > 0) {
-        return { type: 'hls', streamUrl: candidates[0], candidates, resolvedFrom: pageUrl };
+    const candidates = new Set(extractM3u8(html, pageUrl));
+
+    for (const m of html.matchAll(/(?:src|file|source|url|stream|hls)["']?\s*[:=]\s*["']([^"']+(?:\.m3u8|player|embed|channel)[^"']*)/gi)) {
+        const abs = resolveUrl(m[1].replace(/\\\//g, '/'), pageUrl);
+        if (abs && !BLOCKED_M3U8_HOSTS.test(abs) && /\.m3u8(\?|$)/i.test(abs)) {
+            candidates.add(abs);
+        }
     }
 
-    const $ = cheerio.load(html);
+    const hlsList = [...candidates];
+    if (hlsList.length > 0) {
+        return { type: 'hls', streamUrl: hlsList[0], candidates: hlsList, resolvedFrom: pageUrl };
+    }
+
     const iframes = [];
-    $('iframe').each((_, el) => {
-        const src = $(el).attr('src') || $(el).attr('data-src');
+    $('iframe, embed, [data-src], [data-iframe]').each((_, el) => {
+        const src =
+            $(el).attr('src') ||
+            $(el).attr('data-src') ||
+            $(el).attr('data-iframe');
         const abs = resolveUrl(src, pageUrl);
         if (abs && !/sporx\.com\/_iframe\/mac-merkezi/i.test(abs) && !iframes.includes(abs)) {
             iframes.push(abs);
@@ -174,7 +186,17 @@ async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
         return { type: 'iframe', streamUrl: iframes[0], candidates: iframes, resolvedFrom: pageUrl };
     }
 
-    return null;
+    return {
+        type: 'fallback',
+        streamUrl: pageUrl,
+        candidates: [pageUrl],
+        resolvedFrom: pageUrl,
+        debug: {
+            htmlLength: html.length,
+            title: cleanTitle($('title').text()),
+            snippet: html.replace(/\s+/g, ' ').slice(0, 400)
+        }
+    };
 }
 
 function parseMatchesFeed(feedText, activeDomain, endpoint) {
@@ -370,7 +392,6 @@ module.exports = async (req, res) => {
             if (!pageUrl) return res.status(400).json({ basarili: false, message: 'Geçersiz url.' });
 
             const resolved = await resolveStreamFromPage(pageUrl, activeDomain, 0);
-            if (!resolved) return res.status(200).json({ basarili: false, message: 'Yayın bulunamadı.' });
 
             return res.status(200).json({
                 basarili: true,
@@ -380,7 +401,8 @@ module.exports = async (req, res) => {
                 proxyUrl: resolved.type === 'hls'
                     ? buildApiUrl(endpoint, { proxyM3u8: '1', kind: 'm3u8', url: resolved.streamUrl, referer: resolved.resolvedFrom }, activeDomain)
                     : null,
-                playerUrl: buildApiUrl(endpoint, { player: '1', url: pageUrl }, activeDomain)
+                playerUrl: buildApiUrl(endpoint, { player: '1', url: pageUrl }, activeDomain),
+                debug: resolved.debug || undefined
             });
         }
 
