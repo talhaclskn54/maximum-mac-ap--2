@@ -17,7 +17,8 @@ function getRequestOrigin(req) {
 
 function getBaseEndpoint(req) {
     const origin = getRequestOrigin(req);
-    const pathname = String(req.url || '/').split('?')[0] || '/';
+    let pathname = String(req.url || '/').split('?')[0] || '/';
+    if (!pathname || pathname === '/favicon.ico') pathname = '/';
     return origin ? `${origin}${pathname}` : pathname;
 }
 
@@ -152,7 +153,24 @@ function parseScheduleFromHtml($) {
     const items = [];
     const seen = new Set();
 
-    // Yaygın yayın akışı / EPG / program kutuları
+    $('script[type="application/ld+json"]').each((_, el) => {
+        try {
+            const json = JSON.parse($(el).text() || '{}');
+            const list = Array.isArray(json) ? json : [json];
+            for (const entry of list) {
+                const events = entry?.broadcastEvent || entry?.program || [];
+                for (const ev of Array.isArray(events) ? events : []) {
+                    const time = cleanText(String(ev?.startDate || '').match(/\b([01]?\d|2[0-3]):[0-5]\d\b/)?.[0] || '');
+                    const program = cleanText(ev?.name || ev?.description || '');
+                    if (time && program && !seen.has(`${time}|${program.toLowerCase()}`)) {
+                        seen.add(`${time}|${program.toLowerCase()}`);
+                        items.push({ time, program });
+                    }
+                }
+            }
+        } catch {}
+    });
+
     $('[class*="akis"], [class*="epg"], [class*="program"], [class*="schedule"], [class*="yayin-akisi"], table tr, li').each((_, el) => {
         const $el = $(el);
         const text = cleanText($el.text());
@@ -200,8 +218,13 @@ async function resolveStreamAndSchedule(pageUrl, activeDomain, depth = 0) {
     }
 
     const iframes = [];
-    $('iframe, embed, [data-src], [data-iframe]').each((_, el) => {
-        const src = $(el).attr('src') || $(el).attr('data-src') || $(el).attr('data-iframe');
+    $('iframe, embed, source, [data-src], [data-iframe], [data-url], [data-stream]').each((_, el) => {
+        const src =
+            $(el).attr('src') ||
+            $(el).attr('data-src') ||
+            $(el).attr('data-iframe') ||
+            $(el).attr('data-url') ||
+            $(el).attr('data-stream');
         const abs = resolveUrl(src, pageUrl);
         if (abs && !iframes.includes(abs)) iframes.push(abs);
     });
@@ -213,9 +236,7 @@ async function resolveStreamAndSchedule(pageUrl, activeDomain, depth = 0) {
                 if (nested?.type === 'hls') {
                     return { ...nested, schedule: schedule.length ? schedule : nested.schedule };
                 }
-            } catch {
-                // sonraki iframe
-            }
+            } catch {}
         }
     }
 
@@ -243,7 +264,11 @@ function parseChannelsAndCategories(html, activeDomain, endpoint) {
     const categoriesMap = new Map();
     const channelsMap = new Map();
 
-    // 1. Menü / kategori linklerini topla
+    const fallbackLogo =
+        resolveUrl($('meta[property="og:image"]').attr('content'), activeDomain) ||
+        resolveUrl($('link[rel*="icon"]').first().attr('href'), activeDomain) ||
+        null;
+
     $('a[href]').each((_, el) => {
         const $a = $(el);
         const href = $a.attr('href') || '';
@@ -264,7 +289,6 @@ function parseChannelsAndCategories(html, activeDomain, endpoint) {
         }
     });
 
-    // 2. Kanal kartlarını / linklerini topla
     const candidateEls = $('a[href]').filter((_, el) => {
         const $el = $(el);
         const href = ($el.attr('href') || '').toLowerCase();
@@ -290,7 +314,10 @@ function parseChannelsAndCategories(html, activeDomain, endpoint) {
             $img.attr('data-lazy-src') ||
             $img.attr('src') ||
             '';
-        const logoUrl = resolveUrl(logoRaw, activeDomain);
+        const resolvedLogo = resolveUrl(logoRaw, activeDomain);
+        const logoUrl = (resolvedLogo && !/default-img\.png/i.test(resolvedLogo))
+            ? resolvedLogo
+            : fallbackLogo;
 
         const title = cleanText(
             $img.attr('alt') ||
@@ -300,7 +327,6 @@ function parseChannelsAndCategories(html, activeDomain, endpoint) {
         );
         if (!title || title.length < 2 || title.length > 80) return;
 
-        // Kart içinde anlık yayın akışı metni varsa yakala
         const liveText = cleanText($card.find('[class*="program"], [class*="akis"], [class*="epg"], [class*="now"], small, time').text());
         const nowMatch = liveText.match(/\b([01]?\d|2[0-3]):[0-5]\d\b/);
 
@@ -338,7 +364,6 @@ function parseChannelsAndCategories(html, activeDomain, endpoint) {
 
     const kanallar = [...channelsMap.values()];
 
-    // Kategorilere göre grupla
     const grouped = {};
     for (const ch of kanallar) {
         if (!grouped[ch.category]) grouped[ch.category] = [];
