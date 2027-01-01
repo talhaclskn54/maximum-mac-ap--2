@@ -1,18 +1,14 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
 
-const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://trgooltv70.top/')
-    .replace(/#.*$/, '')
-    .replace(/\/+$/, '');
-const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 120000);
+const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://trgooltv70.top/').replace(/\/+$/, '');
+const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
-    const cleaned = String(raw).trim().replace(/#.*$/, '').replace(/\/+$/, '');
-    if (!cleaned) return DEFAULT_TARGET;
     try {
-        const u = new URL(cleaned.startsWith('http') ? cleaned : `https://${cleaned}`);
+        const u = new URL(String(raw).trim());
         return `${u.protocol}//${u.host}`;
     } catch {
         return DEFAULT_TARGET;
@@ -28,15 +24,12 @@ function resolveUrl(href, baseUrl) {
     }
 }
 
-function cleanText(str) {
-    return String(str || '').replace(/\s+/g, ' ').trim();
-}
-
 function buildHeaders(domain, refererOverride) {
     return {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Referer': refererOverride || `${domain}/`,
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Origin': domain,
+        'Accept': '*/*',
         'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
         'Cache-Control': 'no-cache'
     };
@@ -45,214 +38,106 @@ function buildHeaders(domain, refererOverride) {
 function getCache(key) {
     const entry = cache.get(key);
     if (!entry) return null;
-    return { data: entry.data, expired: Date.now() > entry.expiresAt };
+    return {
+        data: entry.data,
+        expired: Date.now() > entry.expiresAt
+    };
 }
 
 function setCache(key, data) {
     cache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-function extractYear(text) {
-    const m = String(text || '').match(/\b(19[5-9]\d|20[0-2]\d)\b/);
-    return m ? m[0] : '';
+function normalizeText(str) {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/ı/g, 'i')
+        .replace(/ğ/g, 'g')
+        .replace(/ü/g, 'u')
+        .replace(/ş/g, 's')
+        .replace(/ö/g, 'o')
+        .replace(/ç/g, 'c');
 }
 
-function extractCast($, fullText) {
-    const cast = new Set();
-    $('[class*="cast"], [class*="oyuncu"], [class*="actor"], [itemprop="actor"], a[href*="oyuncu"]').each((_, el) => {
-        const name = cleanText($(el).text());
-        if (name && name.length > 1 && name.length < 60) cast.add(name);
-    });
+function makeProxyUrl(targetUrl, referer, kind = 'auto') {
+    return `/?proxyM3u8=1&kind=${kind}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
+}
 
-    if (cast.size === 0) {
-        const m = String(fullText || '').match(/(?:oyuncular|başroller|cast)\s*[:\-]\s*([^\n]+)/i);
-        if (m) {
-            m[1].split(/[,|•/]/).forEach((part) => {
-                const t = cleanText(part);
-                if (t && t.length > 1 && t.length < 60) cast.add(t);
-            });
-        }
+function extractM3u8Candidates(text, baseUrl) {
+    const found = new Set();
+    const raw = String(text || '').replace(/\\\//g, '/');
+
+    for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
+        found.add(m[0]);
     }
-    return [...cast].slice(0, 20);
+    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
+        const resolved = resolveUrl(m[1], baseUrl);
+        if (resolved) found.add(resolved);
+    }
+    return [...found];
 }
 
-function extractEpisodes($, pageUrl) {
-    const episodes = [];
-    const seen = new Set();
+function rewriteM3u8Playlist(manifestText, manifestUrl, referer) {
+    const lines = String(manifestText || '').split(/\r?\n/);
+    const out = [];
 
-    $('[class*="episode"], [class*="bolum"], [class*="season"] li, [class*="bolumler"] a, [class*="bolumler"] tr, [class*="bolumler"] div').each((_, el) => {
-        const $el = $(el);
-        const linkEl = $el.is('a') ? $el : $el.find('a[href]').first();
-        const href = resolveUrl(linkEl.attr('href'), pageUrl);
-        const title = cleanText(
-            $el.find('[class*="title"], [class*="name"], h3, h4, strong').first().text() ||
-            linkEl.text()
-        );
-        const description = cleanText(
-            $el.find('[class*="desc"], [class*="summary"], [class*="ozet"], p').first().text()
-        );
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('#') && trimmed.includes('URI="')) {
+            out.push(
+                trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
+                    const abs = resolveUrl(uri, manifestUrl) || uri;
+                    return `URI="${makeProxyUrl(abs, referer, 'seg')}"`;
+                })
+            );
+            continue;
+        }
+        if (trimmed.startsWith('#') || !trimmed) {
+            out.push(line);
+            continue;
+        }
+        const resolved = resolveUrl(trimmed, manifestUrl) || trimmed;
+        const isNestedPlaylist = /\.m3u8(\?|$)/i.test(resolved);
+        out.push(makeProxyUrl(resolved, referer, isNestedPlaylist ? 'm3u8' : 'seg'));
+    }
 
-        if (!title || title.length < 2 || title.length > 160) return;
-        const looksLikeEpisode = /sezon|bölüm|bolum|episode|s\d+\s*e\d+/i.test(`${title} ${href || ''}`);
-        if (!looksLikeEpisode) return;
-
-        const key = `${title.toLowerCase()}|${href || ''}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-
-        episodes.push({
-            title,
-            description,
-            url: href || pageUrl
-        });
-    });
-
-    return episodes.slice(0, 120);
+    return out.join('\n');
 }
 
-function extractMediaUrls($, html, pageUrl) {
-    const iframes = [];
+async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
+    const headers = buildHeaders(activeDomain, `${activeDomain}/`);
+    const resp = await axios.get(pageUrl, { headers, timeout: 9000 });
+    const html = String(resp.data || '');
+
+    const m3u8Candidates = extractM3u8Candidates(html, pageUrl);
+    if (m3u8Candidates.length > 0) {
+        return { type: 'hls', streamUrl: m3u8Candidates[0], candidates: m3u8Candidates, resolvedFrom: pageUrl };
+    }
+
+    const $ = cheerio.load(html);
+    const iframeUrls = [];
     $('iframe').each((_, el) => {
-        const src = resolveUrl($(el).attr('src') || $(el).attr('data-src'), pageUrl);
-        if (src && !iframes.includes(src)) iframes.push(src);
+        const src = $(el).attr('src') || $(el).attr('data-src');
+        const abs = resolveUrl(src, pageUrl);
+        if (abs) iframeUrls.push(abs);
     });
 
-    const m3u8 = [];
-    for (const m of String(html || '').replace(/\\\//g, '/').matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
-        if (!m3u8.includes(m[0])) m3u8.push(m[0]);
+    if (depth < 1) {
+        for (const iframeUrl of iframeUrls.slice(0, 3)) {
+            try {
+                const nested = await resolveStreamFromPage(iframeUrl, activeDomain, depth + 1);
+                if (nested?.type === 'hls') return nested;
+            } catch {
+                // sonraki iframe
+            }
+        }
     }
 
-    const videos = [];
-    $('video source, video').each((_, el) => {
-        const src = resolveUrl($(el).attr('src'), pageUrl);
-        if (src && !videos.includes(src)) videos.push(src);
-    });
+    if (iframeUrls.length > 0) {
+        return { type: 'iframe', streamUrl: iframeUrls[0], candidates: iframeUrls, resolvedFrom: pageUrl };
+    }
 
-    return {
-        streamUrl: m3u8[0] || videos[0] || iframes[0] || '',
-        m3u8,
-        videos,
-        iframes
-    };
-}
-
-async function fetchHtml(url, domain) {
-    const resp = await axios.get(url, {
-        headers: buildHeaders(domain, `${domain}/`),
-        timeout: 10000
-    });
-    return String(resp.data || '');
-}
-
-async function parseDetail(pageUrl, domain) {
-    const cacheKey = `detail:${pageUrl}`;
-    const cached = getCache(cacheKey);
-    if (cached && !cached.expired) return cached.data;
-
-    const html = await fetchHtml(pageUrl, domain);
-    const $ = cheerio.load(html);
-    const bodyText = cleanText($('body').text());
-
-    const title = cleanText(
-        $('h1').first().text() ||
-        $('meta[property="og:title"]').attr('content') ||
-        $('title').text().split('|')[0]
-    );
-
-    const description = cleanText(
-        $('meta[name="description"]').attr('content') ||
-        $('meta[property="og:description"]').attr('content') ||
-        $('[class*="description"], [class*="summary"], [class*="ozet"], [class*="konu"], [class*="plot"]').first().text()
-    );
-
-    const metaYearText = cleanText(
-        $('[class*="year"], [class*="yil"], [class*="date"], [itemprop="datePublished"]').first().text()
-    );
-    const year = extractYear(metaYearText) || extractYear(description) || extractYear(title);
-
-    const isMovie = /film/i.test(pageUrl) || /film/i.test(title) || /film/i.test($('body').attr('class') || '');
-    const cast = extractCast($, bodyText);
-    const episodes = isMovie ? [] : extractEpisodes($, pageUrl);
-    const media = extractMediaUrls($, html, pageUrl);
-
-    const detail = {
-        title,
-        type: isMovie ? 'film' : 'dizi',
-        year,
-        description,
-        cast,
-        movieUrl: isMovie ? (media.streamUrl || pageUrl) : '',
-        streamUrl: media.streamUrl,
-        m3u8: media.m3u8,
-        iframes: media.iframes,
-        pageUrl,
-        episodes
-    };
-
-    setCache(cacheKey, detail);
-    return detail;
-}
-
-async function parseListingPage(url, domain, forcedType) {
-    const html = await fetchHtml(url, domain);
-    const $ = cheerio.load(html);
-    const items = [];
-    const seen = new Set();
-
-    $('a[href]').each((_, el) => {
-        const $a = $(el);
-        const href = resolveUrl($a.attr('href'), domain);
-        if (!href || !href.startsWith(domain)) return;
-
-        const pathOnly = new URL(href).pathname;
-        if (
-            pathOnly === '/' ||
-            /^\/(kategori|kategoriler|sayfa|page|iletisim|dmca|gizlilik|login|register|arama|search)(\/|$)/i.test(pathOnly)
-        ) {
-            return;
-        }
-
-        const card = $a.closest('article, .card, .item, .movie, .series, .dizi, .film, li');
-        const title = cleanText(
-            card.find('h2, h3, h4, [class*="title"], [class*="name"]').first().text() ||
-            $a.attr('title') ||
-            $a.text()
-        );
-        if (!title || title.length < 2 || title.length > 120) return;
-        if (/^(tüm diziler|öne çıkan diziler|filmler|ana sayfa|giriş)$/i.test(title)) return;
-
-        if (seen.has(href)) return;
-        seen.add(href);
-
-        const poster = resolveUrl(
-            card.find('img').attr('data-src') || card.find('img').attr('src') || $a.find('img').attr('src'),
-            domain
-        ) || '';
-
-        const type = forcedType || (/film/i.test(pathOnly) ? 'film' : 'dizi');
-        items.push({
-            title,
-            type,
-            year: extractYear(card.text()),
-            poster,
-            pageUrl: href
-        });
-    });
-
-    return items;
-}
-
-async function mapWithConcurrency(list, limit, worker) {
-    const results = new Array(list.length);
-    let idx = 0;
-    const runners = Array.from({ length: Math.min(limit, list.length) }, async () => {
-        while (idx < list.length) {
-            const current = idx++;
-            results[current] = await worker(list[current], current);
-        }
-    });
-    await Promise.all(runners);
-    return results;
+    return null;
 }
 
 module.exports = async (req, res) => {
@@ -266,72 +151,125 @@ module.exports = async (req, res) => {
 
     if (req.method === 'OPTIONS') return res.status(200).end();
 
-    const domain = normalizeDomain(req.query.domain);
+    const activeDomain = normalizeDomain(req.query.domain);
+    const headers = buildHeaders(activeDomain);
 
     try {
-        if (req.query.detail === '1' && req.query.url) {
-            const targetUrl = resolveUrl(req.query.url, domain);
-            if (!targetUrl) {
-                return res.status(400).json({ basarili: false, hata: 'Geçersiz url' });
-            }
-            const detail = await parseDetail(targetUrl, domain);
-            return res.status(200).json({ basarili: true, domain, ...detail });
-        }
+        if (req.query.proxyM3u8 && req.query.url) {
+            const targetUrl = resolveUrl(req.query.url, activeDomain);
+            if (!targetUrl) return res.status(400).send('Geçersiz yayın URL');
 
-        const listKey = `catalog:${domain}`;
-        const cached = getCache(listKey);
-        if (cached && !cached.expired && req.query.refresh !== '1' && req.query.enrich !== '1') {
-            return res.status(200).json({ ...cached.data, cached: true });
-        }
+            const referer = req.query.referer || `${activeDomain}/`;
+            const kind = req.query.kind || 'auto';
+            const isSeg = kind === 'seg' || (!/\.m3u8(\?|$)/i.test(targetUrl) && kind !== 'm3u8');
 
-        const [homeItems, movieItems] = await Promise.allSettled([
-            parseListingPage(`${domain}/`, domain, null),
-            parseListingPage(`${domain}/filmler`, domain, 'film')
-        ]);
-
-        const merged = new Map();
-        for (const resItem of [
-            ...(homeItems.status === 'fulfilled' ? homeItems.value : []),
-            ...(movieItems.status === 'fulfilled' ? movieItems.value : [])
-        ]) {
-            if (!merged.has(resItem.pageUrl)) merged.set(resItem.pageUrl, resItem);
-        }
-
-        const maxItems = Math.min(Number(req.query.limit || 40), 100);
-        let items = [...merged.values()].slice(0, maxItems);
-
-        if (req.query.enrich === '1') {
-            const enrichLimit = Math.min(Number(req.query.enrichLimit || 10), 25);
-            const enriched = await mapWithConcurrency(items.slice(0, enrichLimit), 4, async (item) => {
-                try {
-                    const d = await parseDetail(item.pageUrl, domain);
-                    return {
-                        ...item,
-                        type: d.type,
-                        year: d.year || item.year,
-                        description: d.description,
-                        cast: d.cast,
-                        movieUrl: d.movieUrl,
-                        streamUrl: d.streamUrl,
-                        episodes: d.episodes
-                    };
-                } catch {
-                    return item;
-                }
+            const resp = await axios.get(targetUrl, {
+                headers: buildHeaders(activeDomain, referer),
+                timeout: 9000,
+                responseType: isSeg ? 'arraybuffer' : 'text'
             });
-            items = [...enriched, ...items.slice(enrichLimit)];
+
+            if (isSeg) {
+                res.setHeader('Content-Type', resp.headers['content-type'] || 'video/mp2t');
+                return res.status(200).send(Buffer.from(resp.data));
+            }
+
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+            return res.status(200).send(rewriteM3u8Playlist(resp.data, targetUrl, referer));
         }
 
-        const payload = {
-            basarili: true,
-            domain,
-            toplam: items.length,
-            icerikler: items
-        };
+        if (req.query.getStream && req.query.url) {
+            const pageUrl = resolveUrl(req.query.url, activeDomain);
+            if (!pageUrl) return res.status(400).json({ basarili: false, message: 'Geçersiz url.' });
 
-        if (req.query.enrich !== '1') setCache(listKey, payload);
+            const cacheKey = `stream:${pageUrl}`;
+            const cached = getCache(cacheKey);
+            if (cached && !cached.expired && req.query.refresh !== '1') {
+                return res.status(200).json({ ...cached.data, cached: true });
+            }
+
+            const resolved = await resolveStreamFromPage(pageUrl, activeDomain, 0);
+            if (!resolved) {
+                return res.status(200).json({ basarili: false, message: 'Yayın bulunamadı.' });
+            }
+
+            const payload = {
+                basarili: true,
+                type: resolved.type,
+                streamUrl: resolved.streamUrl,
+                candidates: resolved.candidates,
+                proxyUrl: resolved.type === 'hls'
+                    ? makeProxyUrl(resolved.streamUrl, resolved.resolvedFrom, 'm3u8')
+                    : null
+            };
+            setCache(cacheKey, payload);
+            return res.status(200).json({ ...payload, cached: false });
+        }
+
+        const listKey = `list:${activeDomain}`;
+        const cachedList = getCache(listKey);
+        if (cachedList && !cachedList.expired && req.query.debug !== '1' && req.query.refresh !== '1') {
+            return res.status(200).json({ ...cachedList.data, cached: true });
+        }
+
+        const { data } = await axios.get(activeDomain, { headers, timeout: 9000 });
+        const html = String(data || '');
+        const $ = cheerio.load(html);
+
+        if (req.query.debug === '1') {
+            const iframes = [];
+            $('iframe').each((_, el) => {
+                iframes.push({ src: $(el).attr('src') || '', dataSrc: $(el).attr('data-src') || '' });
+            });
+
+            const m3u8Hits = extractM3u8Candidates(html, activeDomain).slice(0, 15);
+            return res.status(200).json({
+                basarili: true,
+                domain: activeDomain,
+                title: $('title').text().trim(),
+                htmlLength: html.length,
+                iframeCount: iframes.length,
+                iframes: iframes.slice(0, 10),
+                m3u8Hits
+            });
+        }
+
+        const maclar = [];
+        const seen = new Set();
+
+        $('a, [data-url], [data-href], [data-stream]').each((_, element) => {
+            const href =
+                $(element).attr('href') ||
+                $(element).attr('data-url') ||
+                $(element).attr('data-href') ||
+                $(element).attr('data-stream');
+            const title = $(element).text().trim().replace(/\s+/g, ' ');
+            if (!href || title.length <= 3) return;
+
+            const lower = normalizeText(title);
+            const hasTime = /\b\d{2}:\d{2}\b/.test(title);
+            const hasVs = /\s-\s|\sv\s|\bvs\b/i.test(lower);
+            const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor)\b/i.test(lower);
+            if (!hasTime && !hasVs && !isChannel) return;
+
+            const fullUrl = resolveUrl(href, activeDomain);
+            if (!fullUrl || seen.has(fullUrl)) return;
+            seen.add(fullUrl);
+
+            const timeMatch = title.match(/\b\d{2}:\d{2}\b/);
+            maclar.push({ title, time: timeMatch ? timeMatch[0] : 'CANLI', pageUrl: fullUrl });
+        });
+
+        const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
+        setCache(listKey, payload);
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
+        const fallbackKey = req.query.getStream && req.query.url
+            ? `stream:${resolveUrl(req.query.url, activeDomain)}`
+            : `list:${activeDomain}`;
+        const fallback = getCache(fallbackKey);
+        if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
+
         return res.status(500).json({
             basarili: false,
             status: error.response?.status || null,
